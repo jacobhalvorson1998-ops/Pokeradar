@@ -115,7 +115,7 @@ export async function discover({client, report}) {
 function dueResolution(record) { return record.status !== 'matched' && (!record.nextRetryAt || record.nextRetryAt <= stamp()); }
 function productFromSet(product, set) { return {...product, set_name: set.name, group_id: set.group_id, game: set.game || 'pokemon'}; }
 /** Whole-set identity resolution followed by exact-variant history/quote refresh. */
-export async function updatePrices(catalog, {client, report}) {
+export async function updatePrices(catalog, {client, report, keyless = false}) {
   const priceStageStarted = Date.now();
   const saved = read('site/prices.json', {version: 4, prices: {}});
   const prices = saved.prices || {};
@@ -149,135 +149,139 @@ export async function updatePrices(catalog, {client, report}) {
     const parent=ids[card.baseKey];
     if(parent?.status==='matched'&&ids[card.key]?.status!=='matched')ids[card.key]={...parent,matchEvidence:parent.matchEvidence+'; TCGdex declares this exact foil treatment',method:'verified card identity plus declared printing'};
   }
-  let setIndex = read('data/ticker_index_cache.json', []);
-  try {
-    const live = await client.get(`${PRICE_URL}/sets?game=pokemon`);
-    if (!Array.isArray(live) || !live.length) throw Error('TickerMint returned no set index');
-    setIndex = live; write('data/ticker_index_cache.json', live);
-  } catch (error) {
-    report.priceErrors++; console.warn(`set index unavailable: ${error.message}; using cached identities and continuing existing matches`);
-  }
-  const groups = new Map();
-  for (const set of setIndex) {
-    const key = normalizedSet(set.name);
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(set);
-  }
-  for(const card of sorted){const r=ids[card.key],sets=groups.get(normalizedSet(card.set))||[];if(r?.status==='matched'&&!r.groupId&&sets.length===1)r.groupId=Number(sets[0].group_id);}
-  const groupsNeeded = new Map();
-  for (const card of sorted) {
-    if (!dueResolution(ids[card.key])) continue;
-    const sets = groups.get(normalizedSet(card.set)) || [];
-    if (sets.length === 1) {
-      const groupId = Number(sets[0].group_id);
-      if (!groupsNeeded.has(groupId)) groupsNeeded.set(groupId, []);
-      groupsNeeded.get(groupId).push(card);
-    }
-  }
-  const groupCache = read('data/ticker_set_cache.json', {});
-  const maxResolve = bounded('MAX_RESOLVE_PER_RUN', 5000, 15000);
-  let attempts = 0;
-  // Set endpoint mapping usually resolves hundreds of cards without any search.
-  await pooled([...groupsNeeded.entries()], 3, async ([groupId, cards]) => {
-    if (attempts >= maxResolve) return;
-    let set = groupCache[groupId];
-    if (set?.checkedAt?.slice(0, 10) !== today()) {
-      set = await client.get(`${PRICE_URL}/sets/${groupId}`);
-      if (!Array.isArray(set?.cards)) throw Error(`invalid whole-set pricing response ${groupId}`);
-      // Cache identity only, not every common's raw market price.
-      set = {group_id: set.group_id, name: set.name, game: set.game, checkedAt: stamp(), cards: set.cards.map(({market, ...product}) => product)};
-      groupCache[groupId] = set; report.priceSetsRetrieved++;
-      write('data/ticker_set_cache.json', groupCache);
-    }
-    for (const card of cards) {
-      if (attempts++ >= maxResolve) break;
-      const candidates = set.cards.map(product => productFromSet(product, set));
-      const productId = parseTickerHits(candidates, card);
-      if (productId) {
-        const product = candidates.find(value => Number(value.product_id) === productId);
-        const verification = verifyTickerProduct(product, card);
-        ids[card.key] = {status: 'matched', productId, groupId, language: 'en', verifiedAt: stamp(), attempts: 0, matchEvidence: verification.evidence, method: 'whole-set exact identity'};
-        report.matches++; console.log(`MATCH ${card.key} -> ${productId} (whole-set English identity)`);
-      } else {
-        const reason = matchFailureReason(candidates, card);
-        ids[card.key] = resolutionFailure(ids[card.key], reason); report.unmatched++;
-        console.log(`UNMATCHED ${card.key}: ${reason}`);
-      }
-    }
-    checkpoint();
-  }, (error, item) => {
-    report.priceErrors++; console.warn(`whole-set mapping: ${error.message}`);
-    if (!(error instanceof BudgetExceeded)) for (const card of item?.[1] || []) if (ids[card.key]?.status !== 'matched') ids[card.key] = resolutionFailure(ids[card.key], error.message, {transient: true});
-    checkpoint();
-  });
-  // Only groups absent from the set index need conservative, lower-rate search.
-  const searchTargets = sorted.filter(card => dueResolution(ids[card.key]) && !groupsNeeded.has(ids[card.key]?.groupId) && !(groups.get(normalizedSet(card.set)) || []).length);
-  const searchQueue = searchTargets.slice(0, Math.min(Math.max(0, maxResolve - attempts), bounded('MAX_SEARCH_PER_RUN', 40, 200)));
-  report.deferredSearches = searchTargets.length - searchQueue.length;
-  console.log(`Search fallback: ${searchQueue.length} requests queued, ${report.deferredSearches} deferred by per-run cap`);
-  await pooled(searchQueue, 2, async card => {
-    const previous = ids[card.key];
+  // Anonymous access is limited to individual products. Reserve the daily
+  // allowance for prices on identities already established by our caches.
+  if (!keyless) {
+    let setIndex = read('data/ticker_index_cache.json', []);
     try {
-      const raw = await client.get(`${PRICE_URL}/products/search?q=${encodeURIComponent(`${card.name} ${card.number}`)}&game=pokemon`, {search: true});
-      const productId = parseTickerHits(raw, card);
-      if (!productId) { ids[card.key] = resolutionFailure(previous, matchFailureReason(raw, card)); report.unmatched++; }
-      else {
-        const product = raw.find(value => Number(value.product_id) === productId);
-        ids[card.key] = {status: 'matched', productId, groupId: product.group_id, language: 'en', attempts: 0, verifiedAt: stamp(), matchEvidence: verifyTickerProduct(product, card).evidence, method: 'exact identity search'};
-        report.matches++;
-      }
+      const live = await client.get(`${PRICE_URL}/sets?game=pokemon`);
+      if (!Array.isArray(live) || !live.length) throw Error('TickerMint returned no set index');
+      setIndex = live; write('data/ticker_index_cache.json', live);
     } catch (error) {
-      if (error instanceof BudgetExceeded) throw error;
-      ids[card.key] = resolutionFailure(previous, error.message, {transient: true}); report.priceErrors++;
-    } finally { console.log(`SEARCH ${ids[card.key]?.status} ${card.key}: ${ids[card.key]?.reason || ids[card.key]?.productId}`); checkpoint(); }
-  }, error => { report.priceErrors++; console.warn(`product search: ${error.message}`); });
-  for (const card of sorted) {
-    const resolution = ids[card.key];
-    const set = groupCache[resolution?.groupId];
-    const product = set?.cards?.find(value => Number(value.product_id) === resolution?.productId);
-    if (product && /\((?:alternate(?: full)? art|alt art)\)/i.test(product.name || '') && verifyTickerProduct(productFromSet(product, set), card).ok) {
-      card.rarity = 'Alt Art';
-      card.rarityEvidence = 'Exact matched TickerMint product explicitly identifies Alternate Art';
+      report.priceErrors++; console.warn(`set index unavailable: ${error.message}; using cached identities and continuing existing matches`);
     }
-  }
-  // The documented whole-set CSV identifies its representative printing.
-  // It can refresh an already verified *same* printing, never resolve a new one.
-  const quoteGroups = new Map();
-  for (const card of sorted) {
-    const record = ids[card.key], previous = prices[card.key];
-    if(card.priceIdentityAmbiguous||card.variantVerified&&previous?.printing!==card.printing)continue;
-    if(previous?.edition&&!['Standard','Unlimited'].includes(card.edition)&&previous.edition!==card.edition)continue;
-    if (record?.status !== 'matched' || !record.groupId || !previous?.verifiedMatch || previous.productId !== record.productId || previous.language !== 'en' || !previous.matchEvidence || !previous.printing) continue;
-    if (!quoteGroups.has(record.groupId)) quoteGroups.set(record.groupId, []);
-    quoteGroups.get(record.groupId).push(card);
-  }
-  console.log(`Bulk CSV quotes: ${quoteGroups.size} verified-printing sets queued`);
-  await pooled([...quoteGroups.entries()].slice(0, bounded('MAX_QUOTE_SETS_PER_RUN', 200, 500)), 3, async ([groupId, cards]) => {
-    const csv = await client.get(`${PRICE_URL}/sets/${groupId}.csv`, {format: 'csv'});
-    const rows = parseCSV(csv);
-    if (!rows.length || !Object.hasOwn(rows[0], 'printing')) throw Error(`set CSV lacks printing metadata: ${groupId}`);
-    report.bulkQuoteSetsRetrieved = (report.bulkQuoteSetsRetrieved || 0) + 1;
-    const byProduct = new Map();for(const card of cards){const id=ids[card.key].productId;if(!byProduct.has(id))byProduct.set(id,[]);byProduct.get(id).push(card);}
-    for (const row of rows) {
-      const productId = Number(row.product_id);
-      for(const card of byProduct.get(productId)||[]){
-      const previous = prices[card.key], value = money(row.market_price_usd), day = String(row.date || '');
-      if (row.printing !== previous.printing || !value || !validDay(day) || day > today() || day < previous.asOf || !isFreshDay(day) || row.url !== `https://tickermint.cards/card/${productId}`) continue;
-      // English was proven when this immutable product ID was bound; CSV's
-      // name, set, full collector number, and printing must still match exactly.
-      const exact = verifyTickerProduct({...row, product_id: productId, set_name: row.set, card_number: row.number, language: previous.language}, card);
-      if (!exact.ok) continue;
-      const history = mergeHistory(previous.history || [], [[day, value]]);
-      prices[card.key] = {...previous, price: value, asOf: day, verifiedAt: stamp(), quoteCheckedAt: stamp(), quoteMethod: 'whole-set CSV; previously verified exact printing', history: history.slice(-120)};
-      const archive = full.prices[card.key];
-      if (archive?.printing === previous.printing && archive.productId === productId) full.prices[card.key] = {...prices[card.key], history: mergeHistory(archive.history || [], [[day, value]])};
-      report.bulkQuotesRetrieved = (report.bulkQuotesRetrieved || 0) + 1;
-      report.quotesRetrieved++; report.freshQuotesRetrieved = (report.freshQuotesRetrieved || 0) + 1;
+    const groups = new Map();
+    for (const set of setIndex) {
+      const key = normalizedSet(set.name);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(set);
+    }
+    for(const card of sorted){const r=ids[card.key],sets=groups.get(normalizedSet(card.set))||[];if(r?.status==='matched'&&!r.groupId&&sets.length===1)r.groupId=Number(sets[0].group_id);}
+    const groupsNeeded = new Map();
+    for (const card of sorted) {
+      if (!dueResolution(ids[card.key])) continue;
+      const sets = groups.get(normalizedSet(card.set)) || [];
+      if (sets.length === 1) {
+        const groupId = Number(sets[0].group_id);
+        if (!groupsNeeded.has(groupId)) groupsNeeded.set(groupId, []);
+        groupsNeeded.get(groupId).push(card);
       }
     }
-    checkpoint();
-    if (report.bulkQuoteSetsRetrieved % 10 === 0) console.log(`BULK PRICE progress: ${report.bulkQuoteSetsRetrieved}/${quoteGroups.size} sets; ${report.bulkQuotesRetrieved || 0} verified quotes; ${Math.round((Date.now() - priceStageStarted) / 1000)}s pricing elapsed`);
-  }, error => { report.priceErrors++; console.warn(`whole-set quote refresh: ${error.message}; saved prices retained`); });
+    const groupCache = read('data/ticker_set_cache.json', {});
+    const maxResolve = bounded('MAX_RESOLVE_PER_RUN', 5000, 15000);
+    let attempts = 0;
+    // Set endpoint mapping usually resolves hundreds of cards without any search.
+    await pooled([...groupsNeeded.entries()], 3, async ([groupId, cards]) => {
+      if (attempts >= maxResolve) return;
+      let set = groupCache[groupId];
+      if (set?.checkedAt?.slice(0, 10) !== today()) {
+        set = await client.get(`${PRICE_URL}/sets/${groupId}`);
+        if (!Array.isArray(set?.cards)) throw Error(`invalid whole-set pricing response ${groupId}`);
+        // Cache identity only, not every common's raw market price.
+        set = {group_id: set.group_id, name: set.name, game: set.game, checkedAt: stamp(), cards: set.cards.map(({market, ...product}) => product)};
+        groupCache[groupId] = set; report.priceSetsRetrieved++;
+        write('data/ticker_set_cache.json', groupCache);
+      }
+      for (const card of cards) {
+        if (attempts++ >= maxResolve) break;
+        const candidates = set.cards.map(product => productFromSet(product, set));
+        const productId = parseTickerHits(candidates, card);
+        if (productId) {
+          const product = candidates.find(value => Number(value.product_id) === productId);
+          const verification = verifyTickerProduct(product, card);
+          ids[card.key] = {status: 'matched', productId, groupId, language: 'en', verifiedAt: stamp(), attempts: 0, matchEvidence: verification.evidence, method: 'whole-set exact identity'};
+          report.matches++; console.log(`MATCH ${card.key} -> ${productId} (whole-set English identity)`);
+        } else {
+          const reason = matchFailureReason(candidates, card);
+          ids[card.key] = resolutionFailure(ids[card.key], reason); report.unmatched++;
+          console.log(`UNMATCHED ${card.key}: ${reason}`);
+        }
+      }
+      checkpoint();
+    }, (error, item) => {
+      report.priceErrors++; console.warn(`whole-set mapping: ${error.message}`);
+      if (!(error instanceof BudgetExceeded)) for (const card of item?.[1] || []) if (ids[card.key]?.status !== 'matched') ids[card.key] = resolutionFailure(ids[card.key], error.message, {transient: true});
+      checkpoint();
+    });
+    // Only groups absent from the set index need conservative, lower-rate search.
+    const searchTargets = sorted.filter(card => dueResolution(ids[card.key]) && !groupsNeeded.has(ids[card.key]?.groupId) && !(groups.get(normalizedSet(card.set)) || []).length);
+    const searchQueue = searchTargets.slice(0, Math.min(Math.max(0, maxResolve - attempts), bounded('MAX_SEARCH_PER_RUN', 40, 200)));
+    report.deferredSearches = searchTargets.length - searchQueue.length;
+    console.log(`Search fallback: ${searchQueue.length} requests queued, ${report.deferredSearches} deferred by per-run cap`);
+    await pooled(searchQueue, 2, async card => {
+      const previous = ids[card.key];
+      try {
+        const raw = await client.get(`${PRICE_URL}/products/search?q=${encodeURIComponent(`${card.name} ${card.number}`)}&game=pokemon`, {search: true});
+        const productId = parseTickerHits(raw, card);
+        if (!productId) { ids[card.key] = resolutionFailure(previous, matchFailureReason(raw, card)); report.unmatched++; }
+        else {
+          const product = raw.find(value => Number(value.product_id) === productId);
+          ids[card.key] = {status: 'matched', productId, groupId: product.group_id, language: 'en', attempts: 0, verifiedAt: stamp(), matchEvidence: verifyTickerProduct(product, card).evidence, method: 'exact identity search'};
+          report.matches++;
+        }
+      } catch (error) {
+        if (error instanceof BudgetExceeded) throw error;
+        ids[card.key] = resolutionFailure(previous, error.message, {transient: true}); report.priceErrors++;
+      } finally { console.log(`SEARCH ${ids[card.key]?.status} ${card.key}: ${ids[card.key]?.reason || ids[card.key]?.productId}`); checkpoint(); }
+    }, error => { report.priceErrors++; console.warn(`product search: ${error.message}`); });
+    for (const card of sorted) {
+      const resolution = ids[card.key];
+      const set = groupCache[resolution?.groupId];
+      const product = set?.cards?.find(value => Number(value.product_id) === resolution?.productId);
+      if (product && /\((?:alternate(?: full)? art|alt art)\)/i.test(product.name || '') && verifyTickerProduct(productFromSet(product, set), card).ok) {
+        card.rarity = 'Alt Art';
+        card.rarityEvidence = 'Exact matched TickerMint product explicitly identifies Alternate Art';
+      }
+    }
+    // The documented whole-set CSV identifies its representative printing.
+    // It can refresh an already verified *same* printing, never resolve a new one.
+    const quoteGroups = new Map();
+    for (const card of sorted) {
+      const record = ids[card.key], previous = prices[card.key];
+      if(card.priceIdentityAmbiguous||card.variantVerified&&previous?.printing!==card.printing)continue;
+      if(previous?.edition&&!['Standard','Unlimited'].includes(card.edition)&&previous.edition!==card.edition)continue;
+      if (record?.status !== 'matched' || !record.groupId || !previous?.verifiedMatch || previous.productId !== record.productId || previous.language !== 'en' || !previous.matchEvidence || !previous.printing) continue;
+      if (!quoteGroups.has(record.groupId)) quoteGroups.set(record.groupId, []);
+      quoteGroups.get(record.groupId).push(card);
+    }
+    console.log(`Bulk CSV quotes: ${quoteGroups.size} verified-printing sets queued`);
+    await pooled([...quoteGroups.entries()].slice(0, bounded('MAX_QUOTE_SETS_PER_RUN', 200, 500)), 3, async ([groupId, cards]) => {
+      const csv = await client.get(`${PRICE_URL}/sets/${groupId}.csv`, {format: 'csv'});
+      const rows = parseCSV(csv);
+      if (!rows.length || !Object.hasOwn(rows[0], 'printing')) throw Error(`set CSV lacks printing metadata: ${groupId}`);
+      report.bulkQuoteSetsRetrieved = (report.bulkQuoteSetsRetrieved || 0) + 1;
+      const byProduct = new Map();for(const card of cards){const id=ids[card.key].productId;if(!byProduct.has(id))byProduct.set(id,[]);byProduct.get(id).push(card);}
+      for (const row of rows) {
+        const productId = Number(row.product_id);
+        for(const card of byProduct.get(productId)||[]){
+        const previous = prices[card.key], value = money(row.market_price_usd), day = String(row.date || '');
+        if (row.printing !== previous.printing || !value || !validDay(day) || day > today() || day < previous.asOf || !isFreshDay(day) || row.url !== `https://tickermint.cards/card/${productId}`) continue;
+        // English was proven when this immutable product ID was bound; CSV's
+        // name, set, full collector number, and printing must still match exactly.
+        const exact = verifyTickerProduct({...row, product_id: productId, set_name: row.set, card_number: row.number, language: previous.language}, card);
+        if (!exact.ok) continue;
+        const history = mergeHistory(previous.history || [], [[day, value]]);
+        prices[card.key] = {...previous, price: value, asOf: day, verifiedAt: stamp(), quoteCheckedAt: stamp(), quoteMethod: 'whole-set CSV; previously verified exact printing', history: history.slice(-120)};
+        const archive = full.prices[card.key];
+        if (archive?.printing === previous.printing && archive.productId === productId) full.prices[card.key] = {...prices[card.key], history: mergeHistory(archive.history || [], [[day, value]])};
+        report.bulkQuotesRetrieved = (report.bulkQuotesRetrieved || 0) + 1;
+        report.quotesRetrieved++; report.freshQuotesRetrieved = (report.freshQuotesRetrieved || 0) + 1;
+        }
+      }
+      checkpoint();
+      if (report.bulkQuoteSetsRetrieved % 10 === 0) console.log(`BULK PRICE progress: ${report.bulkQuoteSetsRetrieved}/${quoteGroups.size} sets; ${report.bulkQuotesRetrieved || 0} verified quotes; ${Math.round((Date.now() - priceStageStarted) / 1000)}s pricing elapsed`);
+    }, error => { report.priceErrors++; console.warn(`whole-set quote refresh: ${error.message}; saved prices retained`); });
+  }
   const needsLegacyVerification = card => prices[card.key]?.price && (prices[card.key].productId!==ids[card.key]?.productId || (card.variantVerified&&prices[card.key].printing!==card.printing) || !prices[card.key]?.printing || prices[card.key]?.language !== 'en' || !prices[card.key]?.matchEvidence);
   const personalPrioritySet=new Set(personalKeys);
   const historyTargets = sorted.filter(card => ids[card.key]?.status === 'matched' && (!historyStatus[card.key]?.nextRetryAt || historyStatus[card.key].nextRetryAt <= stamp()) && (prices[card.key]?.historyChecked !== today() || needsLegacyVerification(card)) && shouldRefreshHistory(prices[card.key],{asOf:today(),startedAt:report.startedAt,identityReview:!!needsLegacyVerification(card)}))
@@ -285,6 +289,15 @@ export async function updatePrices(catalog, {client, report}) {
   if (!historyTargets.length && !report.freshQuotesRetrieved) {
     const confirm = sorted.find(card => ids[card.key]?.status === 'matched' && prices[card.key]?.printing && (!historyStatus[card.key]?.nextRetryAt || historyStatus[card.key].nextRetryAt <= stamp()));
     if (confirm) historyTargets.push(confirm); // Confirm one real quote on an otherwise up-to-date repeat.
+  }
+  if (keyless) {
+    // Rotate established exact printings before spending reads on unknown variants.
+    const established = card => {
+      const old = prices[card.key];
+      return old?.verifiedMatch && !needsLegacyVerification(card) && !card.priceIdentityAmbiguous &&
+        (!old.edition || old.edition === card.edition);
+    };
+    historyTargets.sort((a,b) => Number(established(b)) - Number(established(a)));
   }
   const saveHistory = async (card,raw) => {
     const resolution = ids[card.key];
@@ -322,7 +335,7 @@ export async function updatePrices(catalog, {client, report}) {
     } catch (error) { if (error instanceof BudgetExceeded) throw error; historyStatus[card.key] = resolutionFailure(historyStatus[card.key], error.message, {transient: true}); report.priceErrors++; console.warn(`price/history failed ${card.key}: ${error.message}; existing verified data preserved`); }
   };
   const historyGroups=new Map();
-  const historyReadLimit=bounded('MAX_HISTORY_PER_RUN',2000,10000);
+  const historyReadLimit=bounded('MAX_HISTORY_PER_RUN',keyless ? 25 : 2000,keyless ? 25 : 10000);
   for(const card of historyTargets){const id=ids[card.key].productId;if(!historyGroups.has(id)){if(historyGroups.size>=historyReadLimit)continue;historyGroups.set(id,[]);}historyGroups.get(id).push(card);}
   await pooled([...historyGroups.entries()],4,async([productId,cards])=>{
     const raw=await client.get(`${PRICE_URL}/products/${productId}/prices`);
@@ -352,7 +365,7 @@ export async function main() {
   const report = {startedAt: stamp(), setsRetrieved: 0, rarityListsRetrieved: 0, detailsRetrieved: 0, discoveryErrors: 0, priceErrors: 0, matches: 0, unmatched: 0, quotesRetrieved: 0, freshQuotesRetrieved: 0, historiesRetrieved: 0, priceSetsRetrieved: 0};
   const deadline = started + bounded('SYNC_BUDGET_MS', 1500000, 1800000);
   const tcgdex = createRateLimitedClient({minInterval: 100, deadline});
-  const ticker = createRateLimitedClient({minInterval: 667, searchInterval: 3000, deadline});
+  const ticker = createRateLimitedClient({minInterval: 1000, retries: 0, deadline});
   const previous = read('site/catalog.json', {cards: [], progress: {}});
   previous.cards=(previous.cards||[]).filter(card=>card.primary!==false);
   let discovery = {cards: [], progress: previous.progress || {}};
@@ -386,7 +399,7 @@ export async function main() {
   write('site/catalog.json', {version: 4, generatedAt: catalogGeneratedAt, count: cards.length, progress: discovery.progress, cards});
   console.log(`Catalog: ${discovery.progress.reviewed || discovery.progress.catalogued} reviewed of ${discovery.progress.universe} physical cards; ${cards.length} eligible; ${report.detailsRetrieved} exceptional detail requests`);
   const priceStarted = Date.now();
-  try { await updatePrices(cards, {client: ticker, report}); }
+  try { await updatePrices(cards, {client: ticker, report, keyless: true}); }
   catch (error) { report.priceErrors++; console.warn(`price provider failed: ${error.message}; all checkpoints and verified snapshots retained`); }
   // Preserve exact provider-identified Alternate Art labels learned during mapping.
   write('site/catalog.json', {version: 4, generatedAt: catalogGeneratedAt, count: cards.length, progress: discovery.progress, cards});

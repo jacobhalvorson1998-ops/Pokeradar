@@ -205,3 +205,26 @@ test('one provider history request populates separate verified foil and edition 
  const script=`import {updatePrices}from ${JSON.stringify(new URL('../scripts/sync.mjs',import.meta.url).href)};const report={quotesRetrieved:0,freshQuotesRetrieved:0,historiesRetrieved:0,priceErrors:0,matches:0,unmatched:0,priceSetsRetrieved:0},calls=[];const client={get:async url=>{calls.push(url);if(url.includes('/sets?'))return[{name:'Cosmic Eclipse',group_id:1}];if(url.endsWith('/prices'))return ${JSON.stringify(raw)};throw Error('Unexpected request '+url)}};await updatePrices(${JSON.stringify(cards)},{client,report});console.log(JSON.stringify({report,calls}));`;
  try{const result=spawnSync(process.execPath,['--input-type=module','-e',script],{env:{...process.env,POKERADAR_ROOT:dir,MAX_HISTORY_PER_RUN:'1'},encoding:'utf8'});assert.equal(result.status,0,result.stderr);const {report,calls}=JSON.parse(result.stdout.trim().split('\n').at(-1));assert.equal(calls.filter(u=>u.endsWith('/prices')).length,1);assert.equal(report.historiesRetrieved,3);const prices=JSON.parse(fs.readFileSync(path.join(dir,'site/prices.json'))).prices;assert.equal(prices[baseKey].price,25);assert.equal(prices[baseKey].matchStatus,'matched');assert.equal(prices[baseKey].identityReview,null);assert.deepEqual(prices[baseKey].history,[[day,25]]);assert.equal(prices[baseKey+'::reverse'].price,8);assert.equal(prices[baseKey+'::first'].price,1000);assert.equal(prices[baseKey+'::first'].edition,'First Edition');}finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test('keyless refresh reserves the 25 lookups for distinct history products', async () => {
+  const {spawnSync} = await import('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pokeradar-free-'));
+  try {
+    const cards = Array.from({length:30}, (_,i)=>({...card,key:'test-'+i}));
+    atomicWriteJSON(path.join(dir,'data/resolved_ids.json'), Object.fromEntries(cards.map(({key},i)=>
+      [key,{status:'matched',productId:i+1,language:'en',matchEvidence:'verified fixture'}])));
+    const script = `
+      import {updatePrices} from ${JSON.stringify(new URL('../scripts/sync.mjs', import.meta.url).href)};
+      const calls=[], report={historiesRetrieved:0,priceErrors:0,quotesRetrieved:0};
+      const client={get:async url=>{calls.push(url);return {Holofoil:[{snapshot_date:new Date().toISOString().slice(0,10),market:10}]}}};
+      await updatePrices(${JSON.stringify(cards)},{client,report,keyless:true});
+      console.log(JSON.stringify(calls));`;
+    const result=spawnSync(process.execPath,['--input-type=module','-e',script],
+      {env:{...process.env,POKERADAR_ROOT:dir,MAX_HISTORY_PER_RUN:'2000'},encoding:'utf8'});
+    assert.equal(result.status,0,result.stderr);
+    const calls=JSON.parse(result.stdout.trim().split('\n').at(-1));
+    assert.equal(calls.length,25);
+    assert.equal(new Set(calls).size,25);
+    assert(calls.every(url=>/\/products\/\d+\/prices$/.test(url)));
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});

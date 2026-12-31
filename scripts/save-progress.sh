@@ -40,7 +40,7 @@ for attempt in 1 2 3; do
   fi
   node scripts/backtest.mjs
   node scripts/build.mjs
-  node scripts/verify-site.mjs
+  POKERADAR_CHECKPOINT=1 node scripts/verify-site.mjs
   git add data site
   if git diff --cached --quiet; then exit 0; fi
   git commit --quiet -m 'Update card catalog and market snapshots'

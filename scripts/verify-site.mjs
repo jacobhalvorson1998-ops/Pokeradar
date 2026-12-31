@@ -4,11 +4,21 @@ import {fileURLToPath} from 'node:url';
 import {gzipSync} from 'node:zlib';
 import assert from 'node:assert/strict';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..'),raw=fs.readFileSync(path.join(root,'site/summary.json')),s=JSON.parse(raw);
-assert.equal(s.version,5);assert.equal(s.modelVersion,'aggregate-opportunity-v1');assert(s.cards.length>0);assert(s.coverage.verified>0);assert(gzipSync(raw).length<2_000_000,'Summary must stay below 2 MB gzip');
+assert.equal(s.version,5);assert.equal(s.modelVersion,'aggregate-opportunity-v1');assert(s.cards.length>0);assert(gzipSync(raw).length<2_000_000,'Summary must stay below 2 MB gzip');
 assert(Number.isFinite(Date.parse(s.updatedAt)));assert(Number.isFinite(Date.parse(s.catalogUpdatedAt)));
 const sourceCatalog=JSON.parse(fs.readFileSync(path.join(root,'site/catalog.json')));
 assert.equal(sourceCatalog.cards.length,s.cards.length,'Published summary dropped catalog records');
 const sets=new Map(s.sets.map(v=>[v.id,v])),rows=s.cards.map(row=>Object.fromEntries(s.columns.map((k,i)=>[k,row[i]]))),ids=new Set(),keys=new Set();
+const verifiedRows=rows.filter(c=>c.verifiedMatch && c.price>0);
+assert.equal(s.coverage.verified,verifiedRows.filter(c=>!c.stale).length);
+if (!s.coverage.verified) {
+  // An outage may age out every quote. Allow only a retained, dated snapshot
+  // during checkpointing. Deployment still requires fresh coverage.
+  assert(process.env.POKERADAR_CHECKPOINT==='1' && verifiedRows.length>0 &&
+    verifiedRows.every(c=>c.stale && c.hasDetail && Number.isFinite(Date.parse(c.asOf))),
+    'No fresh verified prices or safe checkpoint');
+  console.warn('Checkpoint only: all verified prices are stale');
+}
 for(const card of rows){assert(!ids.has(card.id));ids.add(card.id);assert(!keys.has(card.key));keys.add(card.key);assert(!Object.hasOwn(card,'history'));assert(sets.has(card.setId));assert(sets.get(card.setId).year===null||sets.get(card.setId).year>0);assert(['buy','investigate','wait','watch','pending'].includes(card.signal));
  if(['buy','investigate'].includes(card.signal)){assert(card.verifiedMatch&&!card.stale&&card.price>0&&card.historyEnough);const d=JSON.parse(fs.readFileSync(path.join(root,'site/details',(card.detailId||card.id)+'.json')));assert(d.score>=(card.signal==='buy'?80:70));assert(d.buyEligible&&d.gates.value&&d.gates.stabilization&&d.gates.setMarket);assert(d.belowAverage90<=-5||d.peers?.reliable&&d.peers.relative30<=-5);assert(d.components.liquidity===0);assert(d.reason&&d.risk&&d.entryPrice>0);assert(d.setTrend.supported);}
  if(card.hasDetail){assert(/^[A-Za-z0-9_.~-]+$/.test(card.detailId));assert(fs.existsSync(path.join(root,'site/details',card.detailId+'.json')));}
